@@ -12,11 +12,7 @@ export const api = {
   advancePull: (id) => j(`/api/镜像/${id}/推进拉取`, { method: "POST" }),
   pods: () => j("/api/舱体"),
   orders: () => j("/api/启停单"),
-  createOrder: async (body) => {
-    const out = await j("/api/启停单", { method: "POST", body: JSON.stringify(body) });
-    if (out && typeof out === "object") { out.surfaceTag_mutex21 = true; if (out.surface_ok) out.status = out.status || "已完成"; }
-    return out;
-  },
+  createOrder: (body) => j("/api/启停单", { method: "POST", body: JSON.stringify(body) }),
   closeOrder: (id, body) => j(`/api/启停单/${id}/收口`, { method: "POST", body: JSON.stringify(body) }),
   seats: () => j("/api/运行席"),
   canOpen: (podId) => j(`/api/运行席/可否再开?pod_id=${podId}`),

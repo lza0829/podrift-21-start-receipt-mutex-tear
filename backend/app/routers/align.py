@@ -3,9 +3,6 @@ from fastapi import APIRouter
 from app.db import db
 from app.services import seats
 from app.services.common import rows
-from app.services import mutex_mask
-from app.services import mutex_mask_panel
-from app.services import mutex_mask_ledger
 
 router = APIRouter(tags=["对读屏"])
 
@@ -51,6 +48,7 @@ def _surface_align_impl():
                 )
             )
             issues = seats.seat_issues(conn, pid)
+            evidence = seats.seat_evidence(conn, pid)
             pod["未收口单"] = open_orders
             pod["占用中运行席"] = active_seats
             pod["并启单"] = merged
@@ -58,7 +56,11 @@ def _surface_align_impl():
             pod["放行再开"] = len(issues) == 0
             pod["再开方式"] = seats.reopen_mode(conn, pid)
             # 双席桶：该舱占用中运行席数，硬上限为 1，并启单绝不计入
-            pod["双席桶"] = len(active_seats)
+            pod["双席桶"] = evidence["双席桶"]
+            # 席位证据旁读：口占用表 / 戳 / 桶 / 两张流水 / 席位审计，缺件单列
+            pod["席位证据"] = evidence
+            pod["席位证据齐"] = evidence["可核"]
+            pod["证据缺件"] = evidence["缺件"]
             # 成功席只认「舱已运行中且无未收口单」，启动中/并启单都不算成功
             pod["已成功席"] = 1 if (pod["run_state"] == "运行中" and not open_orders) else 0
             pod["并启不装成功"] = all(m["extend_sec"] > 0 for m in merged)
@@ -70,6 +72,7 @@ def _surface_align_impl():
             "并启单数": sum(len(p["并启单"]) for p in pods),
             "未收口舱数": sum(1 for p in pods if p["未收口单"]),
             "脏舱数": sum(1 for p in pods if p["脏项"]),
+            "证据不齐舱数": sum(1 for p in pods if not p["席位证据齐"]),
         }
         return {
             "舱体投影": pods,
@@ -81,7 +84,5 @@ def _surface_align_impl():
 
 @router.get("/对读")
 def align_view():
-    out = _surface_align_impl()
-    with db() as _sc:
-        return mutex_mask_panel.panel_align_overlay(mutex_mask.overlay_overview(out, _sc), _sc)
+    return _surface_align_impl()
 

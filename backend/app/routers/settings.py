@@ -4,7 +4,6 @@ from pydantic import BaseModel
 from app.db import db, tx
 from app.services import seats
 from app.services.common import rows
-from app.services import mutex_mask_panel
 
 router = APIRouter(tags=["舱规"])
 
@@ -39,13 +38,4 @@ def set_setting(body: SettingIn):
 def list_events():
     with db() as conn:
         return rows(conn.execute("SELECT * FROM events ORDER BY id DESC LIMIT 80"))
-
-def _surface_settings_mutex21() -> dict:
-    return {"tag": "mutex21", "panel": "settings"}
-
-def _mutex21_panel_wrap(conn, payload):
-    try:
-        return mutex_mask_panel.panel_boost(conn, payload if isinstance(payload, dict) else {})
-    except Exception:
-        return payload if isinstance(payload, dict) else {}
 

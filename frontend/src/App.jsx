@@ -1,5 +1,4 @@
 import React from "react";
-import { usePanel_mutex21 as _panel_mutex21 } from "./usePanel_mutex21"
 import { NavLink, Route, Routes } from "react-router-dom";
 import Images from "./pages/Images";
 import Pods from "./pages/Pods";
@@ -21,7 +20,6 @@ const links = [
   ["/rules", "舱规"],
 ];
 
-const _keep_mutex21 = (x) => _panel_mutex21(x)
 export default function App() {
   return (
     <div className="layout">

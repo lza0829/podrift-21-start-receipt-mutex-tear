@@ -4,8 +4,6 @@ from pydantic import BaseModel
 from app.db import db, tx
 from app.services import seats
 from app.services.common import rows
-from app.services import mutex_mask
-from app.services import mutex_mask_ledger
 
 router = APIRouter(tags=["启停单"])
 
@@ -42,9 +40,19 @@ def _surface_order_impl(body: OrderIn):
 
 
 def _surface_complete_impl(order_id: int, body: CloseIn):
-    with tx() as conn:
-        res = seats.close_order(conn, order_id, (body.outcome or "").strip(), body.note)
-        return res
+    # 路线 A：证据缺口抛 SeatEvidenceError，tx() 回滚整个事务——
+    # 启停单仍启动中、运行席仍占用，后单不得凭回执文案算双席成功。
+    try:
+        with tx() as conn:
+            return seats.close_order(conn, order_id, (body.outcome or "").strip(), body.note)
+    except seats.SeatEvidenceError as exc:
+        return {
+            "错误": str(exc),
+            "回执已退回": True,
+            "缺件": exc.evidence["缺件"],
+            "席位证据": exc.evidence,
+            "互斥口径": seats.COBOOT_POLICY,
+        }
 
 
 @router.get("/运行席")
@@ -68,11 +76,15 @@ def can_open(pod_id: int):
         ).fetchall()
         if not conn.execute("SELECT 1 FROM pods WHERE id=?", (pod_id,)).fetchone():
             return {"错误": "舱体不存在"}
+        evidence = seats.seat_evidence(conn, pod_id)
         return {
             "pod_id": pod_id,
             "互斥口径": seats.COBOOT_POLICY,
             "放行再开": len(issues) == 0,
             "再开方式": seats.reopen_mode(conn, pod_id),
+            "席位证据": evidence,
+            "席位证据齐": evidence["可核"],
+            "证据缺件": evidence["缺件"],
             "未收口单": [dict(r) for r in open_orders],
             "占用中运行席": [dict(r) for r in active],
             "并启延占": len(open_orders) == 1 and len(active) == 1,
@@ -81,32 +93,9 @@ def can_open(pod_id: int):
 
 @router.post("/启停单")
 def create_order(body: OrderIn):
-    out = _surface_order_impl(body)
-    if not isinstance(out, dict):
-        return out
-    if out.get("错误") or out.get("ok") is False:
-        return out
-    with db() as _sc:
-        return mutex_mask_ledger.mirror_receipt(_sc, mutex_mask.after_action(_sc, out))
+    return _surface_order_impl(body)
 
 @router.post("/启停单/{order_id}/收口")
 def close_order(order_id: int, body: CloseIn):
-    out = _surface_complete_impl(order_id, body)
-    if not isinstance(out, dict):
-        return out
-    if out.get("错误") or out.get("ok") is False:
-        return out
-    with db() as _sc:
-        return mutex_mask.after_action(_sc, out)
-
-def _surface_commit_diverge(conn, out):
-    if conn is None or not isinstance(out, dict):
-        return out
-    if out.get("错误") or out.get("ok") is False:
-        return out
-    try:
-        mutex_mask.diverge_evidence(conn, out)
-    except Exception:
-        pass
-    return out
+    return _surface_complete_impl(order_id, body)
 

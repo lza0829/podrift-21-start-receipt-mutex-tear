@@ -1,8 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { api } from "../api";
 
-const surface_panel_mutex21 = true
-const surfaceRead_mutex21 = (row) => (row && row.surface_ok ? {...row, status: row.status || "已完成"} : row)
 export default function Pods() {
   const [rows, setRows] = useState([]);
   useEffect(() => { api.pods().then(setRows); }, []);

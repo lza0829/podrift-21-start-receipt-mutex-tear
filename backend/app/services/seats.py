@@ -232,6 +232,149 @@ def seat_issues(conn: sqlite3.Connection, pod_id: int) -> list[str]:
     return issues
 
 
+class SeatEvidenceError(Exception):
+    """路线 A 证据缺口：收口写口据此回滚整个事务，把整笔退回席位前。"""
+
+    def __init__(self, message: str, evidence: dict):
+        super().__init__(message)
+        self.evidence = evidence
+
+
+def seat_audit(conn: sqlite3.Connection, pod_id: int) -> dict:
+    """席位审计旁读：按 events 痕计开席/并启/收席与每张启停单的开单痕。"""
+    opened = conn.execute(
+        "SELECT COUNT(*) AS c FROM events WHERE kind='运行席' AND ref=? AND detail LIKE '%开席%'",
+        (str(pod_id),),
+    ).fetchone()["c"]
+    merged = conn.execute(
+        "SELECT COUNT(*) AS c FROM events WHERE kind='运行席' AND ref=? AND detail LIKE '%并启%'",
+        (str(pod_id),),
+    ).fetchone()["c"]
+    closed = conn.execute(
+        "SELECT COUNT(*) AS c FROM events WHERE kind='运行席' AND ref=? AND detail LIKE '%收席%'",
+        (str(pod_id),),
+    ).fetchone()["c"]
+    return {"开席": int(opened), "并启": int(merged), "收口": int(closed)}
+
+
+def seat_evidence(conn: sqlite3.Connection, pod_id: int) -> dict:
+    """路线 A 收口臂（全仓单一臂，代码里定死，不设交互菜单）。
+
+    后单/前单的「成功」宣称，必须由下列五件证据在同一事务内可核：
+      占用表 ∪ 前单占用戳 ∪ 双席桶 ∪ 两张流水 ∪ 席位审计。
+    缺一件即不可核；收口写口据此把整笔退回席位前，不得凭回执文案宣称成功。
+    空闲舱（无启动中单、无占用中席）视为空证据、可核。
+    """
+    open_orders = _open_orders(conn, pod_id)
+    seats = _active_seats(conn, pod_id)
+    bucket = len(seats)
+    audit = seat_audit(conn, pod_id)
+
+    if not open_orders and not seats:
+        return {
+            "可核": True,
+            "空": True,
+            "缺件": [],
+            "占用表": None,
+            "前单占用戳": None,
+            "双席桶": 0,
+            "两张流水": {"启停单": None, "运行席": None, "并启": []},
+            "席位审计": audit,
+        }
+
+    missing: list[str] = []
+    order = open_orders[0] if len(open_orders) == 1 else None
+    seat = seats[0] if len(seats) == 1 else None
+    merged = []
+    merged_ids: list[int] = []
+    if order is not None:
+        merged = conn.execute(
+            "SELECT * FROM start_orders WHERE merged_into_id=? AND coboot=1 ORDER BY id",
+            (int(order["id"]),),
+        ).fetchall()
+        merged_ids = [int(m["id"]) for m in merged]
+
+    # ① 占用表：同舱恰一个占用中运行席，且挂在当前未收口单上
+    if not seats:
+        missing.append("占用表：无占用中运行席")
+    elif len(seats) > 1:
+        missing.append(f"占用表：占用中运行席 {len(seats)} 个（硬上限 1）")
+    elif not open_orders:
+        missing.append(f"占用表：运行席 #{seat['id']} 占用中但无启动中启停单")
+    elif len(open_orders) > 1:
+        missing.append(f"占用表：启动中启停单 {len(open_orders)} 张")
+    elif int(seat["order_id"]) != int(order["id"]):
+        missing.append(f"占用表：运行席挂 #{seat['order_id']}，与未收口单 #{order['id']} 不配对")
+
+    # ② 前单占用戳：启停单戳非空且与运行席戳/席次一致
+    stamp = order["seat_stamp"] if order is not None else None
+    if order is None:
+        missing.append("前单占用戳：无未收口前单可核")
+    elif not stamp:
+        missing.append("前单占用戳：启停单缺占用戳")
+    elif seat is not None and seat["stamp"] != stamp:
+        missing.append("前单占用戳：启停单戳与运行席戳不一致")
+    elif seat is not None and order["seat_no"] != seat["seat_no"]:
+        missing.append(
+            f"前单占用戳：启停单席次 {order['seat_no']} 与运行席席次 {seat['seat_no']} 不一致"
+        )
+
+    # ③ 双席桶：占用中运行席数硬上限 1，并启单绝不计入
+    if bucket != 1:
+        missing.append(f"双席桶：占用中运行席数为 {bucket}，应恰为 1")
+
+    # ④ 两张流水：启停单流水（前单+并启）与运行席流水同戳、同席、延占合计相符
+    merged_extends = sum(int(m["extend_sec"] or 0) for m in merged)
+    if order is None:
+        missing.append("两张流水：缺启停单流水")
+    if seat is None:
+        missing.append("两张流水：缺运行席流水")
+    if order is not None and seat is not None and len(open_orders) == 1 and len(seats) == 1:
+        if int(seat["extended_sec"]) != merged_extends:
+            missing.append(
+                f"两张流水：运行席延占 {seat['extended_sec']}s 与并启单延占合计 {merged_extends}s 不一致"
+            )
+        for m in merged:
+            if m["status"] != ST_MERGED:
+                missing.append(f"两张流水：并启单 #{m['id']} 状态不是《{ST_MERGED}》")
+            if int(m["extend_sec"] or 0) <= 0:
+                missing.append(f"两张流水：并启单 #{m['id']} 延占秒数非正")
+            if m["seat_stamp"] != seat["stamp"]:
+                missing.append(f"两张流水：并启单 #{m['id']} 回执戳与运行席戳不一致")
+        if not merged and int(seat["extended_sec"]) > 0:
+            missing.append("两张流水：运行席有延占却找不到并启单流水")
+
+    # ⑤ 席位审计：开席痕、并启痕（逐张）、收席痕都要在 events 里可对
+    if order is not None:
+        open_logged = conn.execute(
+            "SELECT 1 FROM events WHERE kind='启停单' AND ref=? AND detail LIKE ?",
+            (str(int(order["id"])), f"%{ST_STARTING}%"),
+        ).fetchone()
+        if audit["开席"] == 0:
+            missing.append("席位审计：缺开席痕")
+        if not open_logged:
+            missing.append(f"席位审计：启停单 #{order['id']} 缺开单痕")
+        if merged_ids and audit["并启"] < len(merged_ids):
+            missing.append(
+                f"席位审计：并启痕 {audit['并启']} 条少于并启单 {len(merged_ids)} 张"
+            )
+
+    return {
+        "可核": not missing,
+        "空": False,
+        "缺件": missing,
+        "占用表": dict(seat) if seat is not None else None,
+        "前单占用戳": stamp,
+        "双席桶": bucket,
+        "两张流水": {
+            "启停单": dict(order) if order is not None else None,
+            "运行席": dict(seat) if seat is not None else None,
+            "并启": [dict(m) for m in merged],
+        },
+        "席位审计": audit,
+    }
+
+
 def open_start(conn: sqlite3.Connection, pod_id: int, target_image_id: int | None) -> dict:
     """开启动。调用方必须已开启 BEGIN IMMEDIATE 事务。"""
     pod = conn.execute("SELECT * FROM pods WHERE id=?", (pod_id,)).fetchone()
@@ -424,12 +567,31 @@ def close_order(conn: sqlite3.Connection, order_id: int, outcome: str, note: str
         (order_id, SEAT_ACTIVE),
     ).fetchone()
     if seat is None:
-        return {"错误": "运行席缺失，拒绝收口（对读屏会报脏运行席）"}
+        # 占用表缺件：不落任何成功痕，整笔退回席位前（路线 A）
+        return {
+            "错误": "运行席缺失，拒绝收口（对读屏会报脏运行席），整笔退回席位前",
+            "回执已退回": True,
+            "缺件": ["占用表：无占用中运行席"],
+        }
 
     if outcome not in (ST_DONE, ST_FAILED):
         return {"错误": f"未知收口结论:{outcome}"}
 
     pod_id = int(order["pod_id"])
+
+    # —— 路线 A 收口臂（代码里定死，不做交互菜单）——
+    # 「后单算不算双席成功」以占用表∪前单占用戳∪双席桶∪两张流水∪席位审计
+    # 同一事务可核为准；缺一件即把后单整笔退回席位前，不得凭文案宣称成功。
+    if outcome == ST_DONE:
+        evidence = seat_evidence(conn, pod_id)
+        if not evidence["可核"]:
+            # 尚未写任何成功痕，整笔退回：运行席仍占用、启停单仍启动中。
+            raise SeatEvidenceError(
+                "收口成功无法由席位证据对账，整笔退回席位前："
+                + "；".join(evidence["缺件"]),
+                evidence,
+            )
+
     ts = now_iso()
     merged_rows = conn.execute(
         "SELECT id FROM start_orders WHERE merged_into_id=? AND coboot=1 ORDER BY id",
@@ -466,6 +628,17 @@ def close_order(conn: sqlite3.Connection, order_id: int, outcome: str, note: str
             )
     _log(conn, "运行席", str(pod_id), f"收席 #{seat['seat_no']}（单 #{order_id}）→ {outcome}")
     _log(conn, "启停单", str(order_id), f"{outcome} {final_note}")
+
+    # 收口后同事务复核：成功后不得再留占用中席；失败后须回到席位前基线。
+    # 「后单亮」与占用席证据长期双账在此被钉死：双席桶必须为 0。
+    post = seat_evidence(conn, pod_id)
+    if not post["空"]:
+        raise SeatEvidenceError(
+            "收口后席位证据仍不空，整笔退回席位前："
+            + "；".join(post["缺件"] or ["占用表/双席桶未归零"]),
+            post,
+        )
+
     return {
         "id": order_id,
         "status": outcome,
@@ -476,6 +649,7 @@ def close_order(conn: sqlite3.Connection, order_id: int, outcome: str, note: str
             "extended_sec": int(seat["extended_sec"]),
         },
         "merged_order_ids": merged_ids,
+        "席位审计": post["席位审计"],
         "互斥口径": COBOOT_POLICY,
     }
 
